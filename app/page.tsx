@@ -1,7 +1,7 @@
 
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Search,
   MapPin,
@@ -150,26 +150,28 @@ export default function Home() {
   const [submitting, setSubmitting] = useState(false);
   const [orderError, setOrderError] = useState("");
   const [orderSuccess, setOrderSuccess] = useState<OrderSuccess | null>(null);
+  const idempotencyKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
+    let interval: ReturnType<typeof setInterval> | undefined;
 
     const fetchMenu = async () => {
-      try {
-        const response = await fetch("/api/menu", { cache: "no-store" });
+      if (document.visibilityState === "hidden") return;
 
+      try {
+        const response = await fetch("/api/menu", { cache: "default" });
         if (!response.ok) throw new Error("Unable to fetch menu");
 
         const data: MenuResponse = await response.json();
-
         if (active) {
           setMenuData(data);
           setError(false);
           setLoading(false);
         }
       } catch (err) {
-        console.error("Menu loading error:", err);
-
+        // Keep the last successful menu visible during temporary API failures.
+        console.warn("Menu refresh failed; keeping the last loaded menu.");
         if (active) {
           setError(true);
           setLoading(false);
@@ -177,12 +179,21 @@ export default function Home() {
       }
     };
 
-    fetchMenu();
-    const interval = setInterval(fetchMenu, 60000);
+    const startPolling = () => {
+      if (interval) clearInterval(interval);
+      if (document.visibilityState === "visible") {
+        void fetchMenu();
+        interval = setInterval(fetchMenu, 60000);
+      }
+    };
+
+    startPolling();
+    document.addEventListener("visibilitychange", startPolling);
 
     return () => {
       active = false;
-      clearInterval(interval);
+      if (interval) clearInterval(interval);
+      document.removeEventListener("visibilitychange", startPolling);
     };
   }, []);
 
@@ -248,10 +259,12 @@ export default function Home() {
   const menuPublished = settings?.menu_status?.toLowerCase() === "published";
 
   const addToCart = (item: MenuItem) => {
-    setCart((current) => ({
-      ...current,
-      [item.product_id]: (current[item.product_id] || 0) + 1,
-    }));
+    setCart((current) => {
+      const total = Object.values(current).reduce((sum, qty) => sum + qty, 0);
+      const currentQty = current[item.product_id] || 0;
+      if (currentQty >= 20 || total >= 50) return current;
+      return { ...current, [item.product_id]: currentQty + 1 };
+    });
   };
 
   const decreaseQuantity = (productId: string) => {
@@ -267,10 +280,12 @@ export default function Home() {
   };
 
   const increaseQuantity = (productId: string) => {
-    setCart((current) => ({
-      ...current,
-      [productId]: (current[productId] || 0) + 1,
-    }));
+    setCart((current) => {
+      const total = Object.values(current).reduce((sum, qty) => sum + qty, 0);
+      const currentQty = current[productId] || 0;
+      if (currentQty >= 20 || total >= 50) return current;
+      return { ...current, [productId]: currentQty + 1 };
+    });
   };
 
   const removeFromCart = (productId: string) => {
@@ -336,9 +351,16 @@ export default function Home() {
     setSubmitting(true);
 
     try {
+      if (!idempotencyKeyRef.current) {
+        idempotencyKeyRef.current = crypto.randomUUID();
+      }
+
       const response = await fetch("/api/orders", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKeyRef.current,
+        },
         body: JSON.stringify({
           customer_name: customerName.trim(),
           whatsapp_number: whatsappNumber.trim(),
@@ -360,6 +382,7 @@ export default function Home() {
       }
 
       setOrderSuccess(result as OrderSuccess);
+      idempotencyKeyRef.current = null;
       setCart({});
       setCheckoutOpen(false);
     } catch (err) {
@@ -382,7 +405,7 @@ export default function Home() {
     );
   }
 
-  if (error || !menuData) {
+  if (!menuData) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-[#faf8f4] px-5">
         <div className="max-w-sm rounded-3xl bg-white p-8 text-center shadow-sm">
@@ -419,6 +442,11 @@ export default function Home() {
 
   return (
     <main className="min-h-screen bg-[#faf8f4] text-[#29271f]">
+      {error && (
+        <div className="bg-amber-50 px-4 py-2 text-center text-xs text-amber-800" role="status">
+          Menu refresh is temporarily unavailable. Showing the last loaded menu.
+        </div>
+      )}
       {/* Header */}
       <header className="sticky top-0 z-30 border-b border-[#eee9df] bg-white/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-5xl items-center justify-between px-5 py-3.5">
